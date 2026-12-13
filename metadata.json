@@ -1,0 +1,6 @@
+{
+  "name": "ForgeSCAD",
+  "description": "Atelier CAO paramétrique OpenSCAD & BOSL2 pour l'impression 3D avec aperçu Three.js, contrôles DFM, assistant IA et exports STL/3MF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
