@@ -5,6 +5,7 @@ export type MaterialPreset =
   | 'pla_slate'
   | 'petg_cyan'
   | 'machined_alu'
+  | 'overhangs'
   | 'normals'
   | 'wireframe'
   | 'xray';
@@ -43,6 +44,9 @@ export interface MeshMetrics {
   openEdges: number;
   minZ: number;
   zGrounded: boolean;
+  overhangArea45Cm2: number;
+  overhangArea60Cm2: number;
+  overhangRatioPct: number;
 }
 
 export interface PrinterProfile {
@@ -53,6 +57,11 @@ export interface PrinterProfile {
   maxZ: number;
 }
 
+export interface CompileAsset {
+  name: string;
+  buffer: ArrayBuffer;
+}
+
 export interface CompileResult {
   id: number;
   ok: boolean;
@@ -60,4 +69,32 @@ export interface CompileResult {
   logs: string[];
   elapsedMs: number;
   error?: string;
+}
+
+export interface StoredAssetSummary {
+  name: string;
+  triangleCount: number;
+  dimensions: [number, number, number];
+  sizeBytes: number;
+  createdAt: number;
+}
+
+export interface ReverseFeatureLevel {
+  coord: number;
+  areaMm2: number;
+  direction: '+' | '-';
+}
+
+export interface ReverseGeometryReport {
+  sourceName: string;
+  triangleCount: number;
+  dimensions: [number, number, number];
+  boundsMin: [number, number, number];
+  boundsMax: [number, number, number];
+  volumeCm3: number;
+  surfaceAreaCm2: number;
+  isWatertight: boolean;
+  zLevels: ReverseFeatureLevel[];
+  xPlanes: ReverseFeatureLevel[];
+  yPlanes: ReverseFeatureLevel[];
 }

@@ -1,8 +1,14 @@
 import { createOpenSCAD } from 'openscad-wasm';
 
+interface CompileAssetPayload {
+  name: string;
+  buffer: ArrayBuffer;
+}
+
 interface CompileRequest {
   id: number;
   code: string;
+  assets?: CompileAssetPayload[];
 }
 
 let bosl2Bundle: Record<string, string> | null = null;
@@ -31,7 +37,7 @@ async function loadBosl2Bundle(): Promise<Record<string, string>> {
 let compileQueue = Promise.resolve();
 
 self.onmessage = (event: MessageEvent<CompileRequest>) => {
-  const { id, code } = event.data;
+  const { id, code, assets } = event.data;
   latestRequestedId = Math.max(latestRequestedId, id);
 
   compileQueue = compileQueue.then(async () => {
@@ -74,11 +80,21 @@ self.onmessage = (event: MessageEvent<CompileRequest>) => {
         inst.FS.writeFile(`/libraries/BOSL2/${fileName}`, fileContent);
       }
 
+      if (assets && assets.length > 0) {
+        for (const asset of assets) {
+          const safeName = asset.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+          if (safeName) {
+            inst.FS.writeFile(`/${safeName}`, new Uint8Array(asset.buffer));
+          }
+        }
+      }
+
       inst.FS.writeFile('/input.scad', code);
       const rc = inst.callMain(['/input.scad', '-o', '/output.stl']);
       const elapsedMs = Math.round(performance.now() - start);
 
-      if (rc !== 0) {
+      const cgalErrorLines = logs.filter((l) => /ERROR:\s*CGAL error|CGAL error:/i.test(l));
+      if (rc !== 0 || cgalErrorLines.length > 0) {
         const errorLines = logs.filter((l) => /error|assertion|syntax|parser|unknown/i.test(l));
         self.postMessage({
           id,

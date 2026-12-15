@@ -5,8 +5,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  RefreshCw,
-  Save,
+  Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { CadViewport } from './components/CadViewport';
@@ -14,14 +14,40 @@ import { EditorPanel } from './components/EditorPanel';
 import { ParamsPanel } from './components/ParamsPanel';
 import { AiPanel } from './components/AiPanel';
 import { DfmExportPanel } from './components/DfmExportPanel';
+import { ImportMeshModal } from './components/ImportMeshModal';
 import {
   analyzeZUpGeometry,
   export3mf,
   exportBinaryStl,
   parseStlToZUpGeometry,
 } from './utils/meshAnalysis';
+import {
+  buildBooleanRemixTemplate,
+  centerAndGroundGeometry,
+  extractReverseGeometryReport,
+  geometryToBinaryStlBuffer,
+  mergeMeshParts,
+  parseImportedMeshFile,
+  renderMultiviewSnapshots,
+  type ParsedMeshPart,
+} from './utils/meshImport';
 import { parseScadParams, updateScadParam } from './utils/scadParams';
+import {
+  createProject,
+  deleteProject,
+  getAllMeshAssets,
+  getMeshAsset,
+  getProject,
+  initProjectStore,
+  listProjects,
+  normalizeAssetName,
+  normalizeModelName,
+  saveMeshAsset,
+  saveProject,
+  setActiveProjectName,
+} from './utils/modelStorage';
 import type {
+  CompileAsset,
   CompileResult,
   MeshMetrics,
   ModelSummary,
@@ -47,22 +73,37 @@ function triggerDownload(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('editor');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const [models, setModels] = useState<ModelSummary[]>([]);
-  const [activeModelName, setActiveModelName] = useState<string>('parametric_enclosure.scad');
+  const [activeModelName, setActiveModelName] = useState<string>('');
   const [code, setCode] = useState<string>('');
-  const [savedCode, setSavedCode] = useState<string>('');
-  const [loadedUpdatedAt, setLoadedUpdatedAt] = useState<number>(0);
-  const [diskUpdateNotice, setDiskUpdateNotice] = useState<boolean>(false);
-  const [autoSync, setAutoSync] = useState<boolean>(true);
+  const [storageBackend, setStorageBackend] = useState<'indexeddb' | 'memory'>('indexeddb');
 
   const [creatingNew, setCreatingNew] = useState(false);
   const [newModelName, setNewModelName] = useState('');
   const [ioStatus, setIoStatus] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const [pendingImport, setPendingImport] = useState<{
+    fileName: string;
+    parts: ParsedMeshPart[];
+  } | null>(null);
+  const [importBusyMode, setImportBusyMode] = useState<'remix' | 'reverse' | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
 
   const [compiling, setCompiling] = useState(false);
   const [compileError, setCompileError] = useState<string | null>(null);
@@ -83,13 +124,65 @@ export default function App() {
   const compileIdRef = useRef(0);
   const debounceTimerRef = useRef<number | null>(null);
   const geometryRef = useRef<THREE.BufferGeometry | null>(null);
-
-  const isDirty = code !== savedCode;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const scadParams = useMemo(() => parseScadParams(code), [code]);
+  const importedAssetInCode = useMemo(() => {
+    const match = code.match(/import\s*\(\s*"([^"]+\.stl)"/i);
+    return match ? match[1] : null;
+  }, [code]);
 
-  // Initialize OpenSCAD + BOSL2 Web Worker
+  const triggerCompile = useCallback((sourceCode: string) => {
+    const worker = workerRef.current;
+    if (!worker || !sourceCode.trim()) return;
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const nextId = ++compileIdRef.current;
+    setCompiling(true);
+    setCompileError(null);
+
+    const needsImportedAssets = /\bimport\s*\(/i.test(sourceCode);
+    if (!needsImportedAssets) {
+      worker.postMessage({ id: nextId, code: sourceCode });
+      return;
+    }
+
+    getAllMeshAssets()
+      .then((stored) => {
+        if (nextId !== compileIdRef.current || workerRef.current !== worker) {
+          return;
+        }
+        const assets: CompileAsset[] = stored.map((a) => ({
+          name: a.name,
+          buffer: a.stlBuffer,
+        }));
+        worker.postMessage({ id: nextId, code: sourceCode, assets });
+      })
+      .catch(() => {
+        if (nextId === compileIdRef.current && workerRef.current === worker) {
+          worker.postMessage({ id: nextId, code: sourceCode });
+        }
+      });
+  }, []);
+
+  const scheduleCompile = useCallback(
+    (sourceCode: string, delayMs = 450) => {
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        triggerCompile(sourceCode);
+      }, delayMs);
+    },
+    [triggerCompile],
+  );
+
+  // Initialize OpenSCAD + BOSL2 Web Worker and hydrate projects from IndexedDB
   useEffect(() => {
+    let cancelled = false;
     const worker = new Worker(new URL('./workers/openscad.worker.ts', import.meta.url), {
       type: 'module',
     });
@@ -134,7 +227,26 @@ export default function App() {
 
     workerRef.current = worker;
 
+    initProjectStore()
+      .then(({ models: initialModels, activeProject, backend }) => {
+        if (cancelled) return;
+        setStorageBackend(backend);
+        setModels(initialModels);
+        setActiveModelName(activeProject.name);
+        setCode(activeProject.code);
+        setAiSummary(activeProject.aiSummary ?? null);
+        setAiPrintNotes(activeProject.aiPrintNotes ?? null);
+        triggerCompile(activeProject.code);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setIoStatus(
+          err instanceof Error ? err.message : 'Impossible d’ouvrir la base IndexedDB.',
+        );
+      });
+
     return () => {
+      cancelled = true;
       worker.terminate();
       workerRef.current = null;
       if (geometryRef.current) {
@@ -142,187 +254,419 @@ export default function App() {
         geometryRef.current = null;
       }
     };
-  }, []);
+  }, [triggerCompile]);
 
-  const triggerCompile = useCallback((sourceCode: string) => {
-    const worker = workerRef.current;
-    if (!worker || !sourceCode.trim()) return;
-    if (debounceTimerRef.current) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    const nextId = ++compileIdRef.current;
-    setCompiling(true);
-    setCompileError(null);
-    worker.postMessage({ id: nextId, code: sourceCode });
-  }, []);
-
-  const scheduleCompile = useCallback(
-    (sourceCode: string, delayMs = 450) => {
-      if (debounceTimerRef.current) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
-      debounceTimerRef.current = window.setTimeout(() => {
-        triggerCompile(sourceCode);
-      }, delayMs);
+  const persistCodeInBrowser = useCallback(
+    (
+      modelName: string,
+      nextCode: string,
+      aiMeta?: { summary?: string | null; printNotes?: string | null },
+    ) => {
+      if (!modelName) return;
+      saveQueueRef.current = saveQueueRef.current
+        .then(async () => {
+          await saveProject(modelName, nextCode, aiMeta);
+          const updatedList = await listProjects();
+          setModels(updatedList);
+          setIoStatus(null);
+        })
+        .catch((err) => {
+          setIoStatus(err instanceof Error ? err.message : 'Erreur de sauvegarde IndexedDB.');
+        });
     },
-    [triggerCompile],
+    [],
   );
 
-  const fetchModelList = useCallback(async (): Promise<ModelSummary[]> => {
-    const res = await fetch('/api/models');
-    if (!res.ok) throw new Error('Impossible de lister les modèles.');
-    const data = (await res.json()) as { models: ModelSummary[] };
-    setModels(data.models);
-    return data.models;
+  const getReferencedAssetsPayload = useCallback(async (scadCode: string) => {
+    const matches = Array.from(scadCode.matchAll(/import\s*\(\s*"([^"]+\.stl)"/gi)).map(
+      (m) => m[1],
+    );
+    const uniqueNames = Array.from(new Set(matches)).slice(0, 4);
+    const out: Array<{ name: string; stlBase64: string }> = [];
+    let totalBytes = 0;
+
+    for (const assetName of uniqueNames) {
+      const asset = await getMeshAsset(assetName);
+      if (asset && totalBytes + asset.stlBuffer.byteLength <= 6 * 1024 * 1024) {
+        totalBytes += asset.stlBuffer.byteLength;
+        out.push({
+          name: asset.name,
+          stlBase64: arrayBufferToBase64(asset.stlBuffer),
+        });
+      }
+    }
+    return out;
   }, []);
 
-  const loadModelFromDisk = useCallback(
+  const selectModel = useCallback(
     async (name: string) => {
       try {
-        const res = await fetch(`/api/models/${encodeURIComponent(name)}`);
-        if (!res.ok) {
-          const data = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(data.error ?? `Erreur ${res.status}`);
+        const found = await getProject(name);
+        if (!found) {
+          setIoStatus('Projet introuvable dans IndexedDB.');
+          return;
         }
-        const data = (await res.json()) as {
-          name: string;
-          code: string;
-          updatedAt: number;
-        };
-        setActiveModelName(data.name);
-        setCode(data.code);
-        setSavedCode(data.code);
-        setLoadedUpdatedAt(data.updatedAt);
-        setDiskUpdateNotice(false);
+        await setActiveProjectName(found.name);
+        setActiveModelName(found.name);
+        setCode(found.code);
+        setAiSummary(found.aiSummary ?? null);
+        setAiPrintNotes(found.aiPrintNotes ?? null);
         setAiPrevCode(null);
+        setConfirmDelete(false);
         setIoStatus(null);
-        triggerCompile(data.code);
+        triggerCompile(found.code);
       } catch (err) {
-        setIoStatus(err instanceof Error ? err.message : 'Erreur chargement modèle.');
+        setIoStatus(err instanceof Error ? err.message : 'Erreur d’ouverture du projet.');
       }
     },
     [triggerCompile],
-  );
-
-  // Initial load
-  useEffect(() => {
-    fetchModelList()
-      .then((list) => {
-        if (list.length > 0) {
-          const preferred =
-            list.find((m) => m.name === 'parametric_enclosure.scad')?.name ?? list[0].name;
-          return loadModelFromDisk(preferred);
-        }
-      })
-      .catch((err) => {
-        setIoStatus(err instanceof Error ? err.message : 'Erreur initialisation.');
-      });
-  }, [fetchModelList, loadModelFromDisk]);
-
-  // Auto-sync polling with disk so external edits to /models/*.scad appear seamlessly
-  useEffect(() => {
-    if (!autoSync || !activeModelName) return;
-
-    const interval = window.setInterval(async () => {
-      try {
-        const res = await fetch('/api/models');
-        if (!res.ok) return;
-        const data = (await res.json()) as { models: ModelSummary[] };
-        setModels(data.models);
-        const match = data.models.find((m) => m.name === activeModelName);
-        if (!match) return;
-
-        if (match.updatedAt > loadedUpdatedAt + 10) {
-          if (!isDirty) {
-            await loadModelFromDisk(activeModelName);
-          } else {
-            setDiskUpdateNotice(true);
-          }
-        }
-      } catch {
-        // silent network hiccup during poll
-      }
-    }, 2500);
-
-    return () => window.clearInterval(interval);
-  }, [autoSync, activeModelName, loadedUpdatedAt, isDirty, loadModelFromDisk]);
-
-  const handleSaveToDisk = useCallback(
-    async (codeToSave = code) => {
-      if (!activeModelName) return;
-      setSaving(true);
-      setIoStatus(null);
-      try {
-        const res = await fetch(`/api/models/${encodeURIComponent(activeModelName)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: codeToSave }),
-        });
-        const data = (await res.json()) as { updatedAt?: number; error?: string };
-        if (!res.ok) {
-          throw new Error(data.error ?? `Erreur ${res.status}`);
-        }
-        setSavedCode(codeToSave);
-        setLoadedUpdatedAt(data.updatedAt ?? Date.now());
-        setDiskUpdateNotice(false);
-        await fetchModelList();
-      } catch (err) {
-        setIoStatus(err instanceof Error ? err.message : 'Échec de sauvegarde.');
-      } finally {
-        setSaving(false);
-      }
-    },
-    [activeModelName, code, fetchModelList],
   );
 
   const handleCreateModel = async (e: React.FormEvent) => {
     e.preventDefault();
     const raw = newModelName.trim();
     if (!raw) return;
-    setIoStatus(null);
     try {
-      const res = await fetch('/api/models', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: raw }),
-      });
-      const data = (await res.json()) as {
-        name?: string;
-        code?: string;
-        updatedAt?: number;
-        error?: string;
-      };
-      if (!res.ok || !data.name || typeof data.code !== 'string') {
-        throw new Error(data.error ?? 'Impossible de créer le modèle.');
-      }
+      const created = await createProject(raw);
+      const updatedList = await listProjects();
       setCreatingNew(false);
       setNewModelName('');
-      await fetchModelList();
-      setActiveModelName(data.name);
-      setCode(data.code);
-      setSavedCode(data.code);
-      setLoadedUpdatedAt(data.updatedAt ?? Date.now());
-      setDiskUpdateNotice(false);
-      triggerCompile(data.code);
+      setModels(updatedList);
+      setActiveModelName(created.name);
+      setCode(created.code);
+      setAiSummary(null);
+      setAiPrintNotes(null);
+      setAiPrevCode(null);
+      setIoStatus(null);
+      triggerCompile(created.code);
     } catch (err) {
-      setIoStatus(err instanceof Error ? err.message : 'Erreur création modèle.');
+      setIoStatus(err instanceof Error ? err.message : 'Impossible de créer le projet.');
+    }
+  };
+
+  const closePendingImport = useCallback(() => {
+    if (pendingImport) {
+      for (const p of pendingImport.parts) {
+        p.geometry.dispose();
+      }
+    }
+    setPendingImport(null);
+    setImportBusyMode(null);
+    setImportError(null);
+  }, [pendingImport]);
+
+  const handleIncomingFile = async (file: File) => {
+    const lower = file.name.toLowerCase();
+    setIoStatus(null);
+
+    if (lower.endsWith('.scad') || file.type.startsWith('text/')) {
+      try {
+        const text = await file.text();
+        const baseNormalized = normalizeModelName(file.name) ?? `import_${Date.now()}.scad`;
+        let targetName = baseNormalized;
+        if (await getProject(targetName)) {
+          const stem = targetName.replace(/\.scad$/i, '');
+          targetName = `${stem}_${Date.now().toString().slice(-4)}.scad`;
+        }
+        const created = await createProject(targetName, text);
+        const updatedList = await listProjects();
+        setModels(updatedList);
+        setActiveModelName(created.name);
+        setCode(created.code);
+        setAiSummary(null);
+        setAiPrintNotes(null);
+        setAiPrevCode(null);
+        triggerCompile(created.code);
+      } catch (err) {
+        setIoStatus(err instanceof Error ? err.message : 'Échec import .scad.');
+      }
+      return;
+    }
+
+    if (lower.endsWith('.stl') || lower.endsWith('.3mf')) {
+      try {
+        const parts = await parseImportedMeshFile(file);
+        setImportError(null);
+        setImportBusyMode(null);
+        setPendingImport({ fileName: file.name, parts });
+      } catch (err) {
+        setIoStatus(err instanceof Error ? err.message : 'Échec lecture fichier 3D.');
+      }
+      return;
+    }
+
+    setIoStatus('Format non reconnu. Importez un fichier .scad, .stl ou .3mf.');
+  };
+
+  const handleImportInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await handleIncomingFile(file);
+  };
+
+  const buildSelectedGeometry = (
+    parts: ParsedMeshPart[],
+    selectedIndex: number,
+    centerAndGround: boolean,
+    fallbackName: string,
+  ): { label: string; geom: THREE.BufferGeometry; triangleCount: number } => {
+    const part =
+      selectedIndex === -1 && parts.length > 1
+        ? mergeMeshParts(parts, fallbackName)
+        : parts[Math.max(0, Math.min(selectedIndex, parts.length - 1))];
+
+    const normalizedGeom = centerAndGround
+      ? centerAndGroundGeometry(part.geometry)
+      : part.geometry.clone();
+
+    if (selectedIndex === -1 && parts.length > 1) {
+      part.geometry.dispose();
+    }
+
+    return {
+      label: part.name,
+      geom: normalizedGeom,
+      triangleCount: part.triangleCount,
+    };
+  };
+
+  const createUniqueProjectName = async (rawStem: string): Promise<string> => {
+    const base = normalizeModelName(rawStem) ?? `modele_${Date.now()}.scad`;
+    let candidate = base;
+    if (await getProject(candidate)) {
+      const stem = candidate.replace(/\.scad$/i, '');
+      candidate = `${stem}_${Date.now().toString().slice(-4)}.scad`;
+    }
+    return candidate;
+  };
+
+  const handleConfirmImportRemix = async ({
+    selectedIndex,
+    centerAndGround,
+  }: {
+    selectedIndex: number;
+    centerAndGround: boolean;
+  }) => {
+    if (!pendingImport || importBusyMode) return;
+    setImportBusyMode('remix');
+    setImportError(null);
+
+    let workingGeom: THREE.BufferGeometry | null = null;
+    try {
+      const { label, geom, triangleCount } = buildSelectedGeometry(
+        pendingImport.parts,
+        selectedIndex,
+        centerAndGround,
+        pendingImport.fileName.replace(/\.(stl|3mf)$/i, ''),
+      );
+      workingGeom = geom;
+
+      const stlBuffer = await geometryToBinaryStlBuffer(geom);
+      const metricsInfo = analyzeZUpGeometry(geom);
+      let assetName = normalizeAssetName(label);
+      if (await getMeshAsset(assetName)) {
+        const stem = assetName.replace(/\.stl$/i, '');
+        assetName = `${stem}_${Date.now().toString().slice(-4)}.stl`;
+      }
+
+      await saveMeshAsset({
+        name: assetName,
+        stlBuffer,
+        triangleCount,
+        dimensions: metricsInfo.dimensions,
+        createdAt: Date.now(),
+      });
+
+      const remixScad = buildBooleanRemixTemplate(assetName, metricsInfo.dimensions);
+      const projectName = await createUniqueProjectName(
+        `${assetName.replace(/\.stl$/i, '')}_remix`,
+      );
+      const created = await createProject(projectName, remixScad);
+      const updatedList = await listProjects();
+
+      setModels(updatedList);
+      setActiveModelName(created.name);
+      setCode(created.code);
+      setAiSummary(null);
+      setAiPrintNotes(null);
+      setAiPrevCode(null);
+      setActiveTab('params');
+      closePendingImport();
+      triggerCompile(created.code);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Erreur lors de l’import remix.');
+      setImportBusyMode(null);
+    } finally {
+      workingGeom?.dispose();
+    }
+  };
+
+  const runReverseEngineeringApi = useCallback(
+    async (geom: THREE.BufferGeometry, sourceLabel: string, targetFileName: string, hint: string) => {
+      geom.computeBoundingBox();
+      if (!geom.attributes.normal) {
+        geom.computeVertexNormals();
+      }
+      const report = extractReverseGeometryReport(geom, sourceLabel);
+      const snapshots = renderMultiviewSnapshots(geom);
+
+      const res = await fetch('/api/ai/generate-scad', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'reverse',
+          prompt: hint,
+          fileName: targetFileName,
+          geometryReport: report,
+          images: snapshots,
+        }),
+      });
+      const data = (await res.json()) as {
+        scadCode?: string;
+        summary?: string;
+        printNotes?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.scadCode) {
+        throw new Error(data.error ?? `Erreur HTTP ${res.status}`);
+      }
+      return {
+        scadCode: data.scadCode,
+        summary: data.summary ?? '',
+        printNotes: data.printNotes ?? '',
+        snapshotCount: snapshots.length,
+      };
+    },
+    [],
+  );
+
+  const handleConfirmImportReverseAi = async ({
+    selectedIndex,
+    centerAndGround,
+    hint,
+  }: {
+    selectedIndex: number;
+    centerAndGround: boolean;
+    hint: string;
+  }) => {
+    if (!pendingImport || importBusyMode) return;
+    setImportBusyMode('reverse');
+    setImportError(null);
+
+    let workingGeom: THREE.BufferGeometry | null = null;
+    try {
+      const { label, geom } = buildSelectedGeometry(
+        pendingImport.parts,
+        selectedIndex,
+        centerAndGround,
+        pendingImport.fileName.replace(/\.(stl|3mf)$/i, ''),
+      );
+      workingGeom = geom;
+
+      const projectName = await createUniqueProjectName(`${label}_bosl2`);
+      const result = await runReverseEngineeringApi(geom, label, projectName, hint);
+
+      const created = await createProject(projectName, result.scadCode);
+      await saveProject(created.name, result.scadCode, {
+        summary: result.summary,
+        printNotes: result.printNotes,
+      });
+      const updatedList = await listProjects();
+
+      setModels(updatedList);
+      setActiveModelName(created.name);
+      setCode(result.scadCode);
+      setAiSummary(result.summary);
+      setAiPrintNotes(result.printNotes);
+      setAiPrevCode(null);
+      setActiveTab('params');
+      closePendingImport();
+      triggerCompile(result.scadCode);
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Échec du reverse engineering IA.',
+      );
+      setImportBusyMode(null);
+    } finally {
+      workingGeom?.dispose();
+    }
+  };
+
+  const handleReverseImportedAsset = async (assetName: string) => {
+    const asset = await getMeshAsset(assetName);
+    let sourceGeom: THREE.BufferGeometry | null = null;
+    let shouldDisposeSource = false;
+
+    try {
+      if (asset) {
+        const loader = new (await import('three/examples/jsm/loaders/STLLoader.js')).STLLoader();
+        sourceGeom = loader.parse(asset.stlBuffer);
+        shouldDisposeSource = true;
+      } else if (geometry) {
+        sourceGeom = geometry;
+      } else {
+        throw new Error(`Maillage ${assetName} introuvable dans IndexedDB.`);
+      }
+
+      const result = await runReverseEngineeringApi(
+        sourceGeom,
+        assetName,
+        activeModelName,
+        'Reconstruis cette pièce en code OpenSCAD + BOSL2 100 % paramétrique (sans import()).',
+      );
+
+      setAiPrevCode(code);
+      setAiSummary(result.summary);
+      setAiPrintNotes(result.printNotes);
+      setCode(result.scadCode);
+      persistCodeInBrowser(activeModelName, result.scadCode, {
+        summary: result.summary,
+        printNotes: result.printNotes,
+      });
+      triggerCompile(result.scadCode);
+
+      return {
+        lineCount: result.scadCode.split(/\r?\n/).length,
+        paramCount: parseScadParams(result.scadCode).length,
+        snapshotCount: result.snapshotCount,
+      };
+    } finally {
+      if (shouldDisposeSource) {
+        sourceGeom?.dispose();
+      }
+    }
+  };
+
+  const handleDeleteActiveModel = async () => {
+    try {
+      const remaining = await deleteProject(activeModelName);
+      setModels(remaining);
+      setConfirmDelete(false);
+      if (remaining[0]) {
+        await selectModel(remaining[0].name);
+      }
+    } catch (err) {
+      setIoStatus(err instanceof Error ? err.message : 'Suppression impossible.');
+      setConfirmDelete(false);
     }
   };
 
   const handleCodeChange = (next: string) => {
     setCode(next);
+    persistCodeInBrowser(activeModelName, next);
     scheduleCompile(next, 600);
   };
 
   const handleParamChange = (name: string, val: number | boolean | string) => {
     const next = updateScadParam(code, name, val);
     setCode(next);
+    persistCodeInBrowser(activeModelName, next);
     scheduleCompile(next, 320);
   };
 
   const handleSaveAndCompile = () => {
-    handleSaveToDisk(code);
+    persistCodeInBrowser(activeModelName, code);
     triggerCompile(code);
   };
 
@@ -331,23 +675,24 @@ export default function App() {
     setAiSummary(summary);
     setAiPrintNotes(printNotes);
     setCode(nextCode);
+    persistCodeInBrowser(activeModelName, nextCode, { summary, printNotes });
     triggerCompile(nextCode);
-    await handleSaveToDisk(nextCode);
   };
 
-  const handleRevertAi = async () => {
+  const handleRevertAi = () => {
     if (!aiPrevCode) return;
     const prev = aiPrevCode;
     setAiPrevCode(null);
     setCode(prev);
+    persistCodeInBrowser(activeModelName, prev);
     triggerCompile(prev);
-    await handleSaveToDisk(prev);
   };
 
   const handleFixCompileErrorWithAi = async () => {
     if (!compileError || fixingWithAi) return;
     setFixingWithAi(true);
     try {
+      const assetsPayload = await getReferencedAssetsPayload(code);
       const res = await fetch('/api/ai/generate-scad', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -356,6 +701,7 @@ export default function App() {
           currentCode: code,
           fileName: activeModelName,
           compileError,
+          assets: assetsPayload,
         }),
       });
       const data = (await res.json()) as {
@@ -400,7 +746,28 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0D1014] text-slate-100">
+    <div
+      className="flex h-screen w-screen flex-col overflow-hidden bg-[#0D1014] text-slate-100"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          setDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) {
+          setDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        const file = e.dataTransfer?.files?.[0];
+        if (file) {
+          void handleIncomingFile(file);
+        }
+      }}
+    >
       {/* Top Bar Contract: Zone 1 (Wordmark) — Zone 2 (4 single-line links) — Zone 3 (1 primary CTA) */}
       <header className="flex h-13 shrink-0 items-center justify-between gap-3 md:gap-8 border-b border-slate-800/90 bg-[#12161D] px-3 md:px-5">
         <a
@@ -459,17 +826,20 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Split CAD Workspace: 3D viewport always visible (top on narrow panes, right on desktop) */}
+      {/* Main Split CAD Workspace: 3D viewport always visible */}
       <main className="relative flex flex-1 min-h-0 flex-col-reverse md:flex-row overflow-hidden">
         {sidebarOpen && (
           <aside className="flex h-[45%] min-h-[240px] w-full flex-col border-t border-slate-800/90 bg-[#12161D] md:h-full md:w-[370px] lg:w-[440px] xl:w-[480px] md:border-t-0 md:border-r shrink-0 overflow-hidden">
-            {/* Active file & disk-sync toolbar */}
+            {/* Active IndexedDB project toolbar */}
             <div className="border-b border-slate-800/90 bg-[#151A22] px-3 py-2.5 space-y-2">
               <div className="flex items-center gap-1.5">
                 <select
                   value={activeModelName}
-                  onChange={(e) => loadModelFromDisk(e.target.value)}
-                  aria-label="Modèle OpenSCAD actif"
+                  onChange={(e) => {
+                    void selectModel(e.target.value);
+                  }}
+                  disabled={models.length === 0}
+                  aria-label="Projet OpenSCAD actif"
                   className="min-w-0 flex-1 rounded border border-slate-700 bg-[#0D1014] px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-amber-500"
                 >
                   {models.map((m) => (
@@ -482,7 +852,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setCreatingNew((v) => !v)}
-                  title="Nouveau fichier .scad"
+                  title="Nouveau projet"
+                  aria-label="Nouveau projet"
                   className="flex h-8 w-8 items-center justify-center rounded border border-slate-700 bg-[#0D1014] text-slate-300 transition-colors hover:border-amber-500/50 hover:text-amber-300 shrink-0"
                 >
                   <Plus className="h-3.5 w-3.5" />
@@ -490,28 +861,34 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => loadModelFromDisk(activeModelName)}
-                  title="Recharger depuis /models"
-                  className="flex items-center gap-1 rounded border border-slate-700 bg-[#0D1014] px-2.5 py-1.5 text-xs text-slate-300 transition-colors hover:border-amber-500/50 hover:text-amber-300 whitespace-nowrap shrink-0"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Importer .scad, .stl ou .3mf"
+                  aria-label="Importer un fichier .scad, .stl ou .3mf"
+                  className="flex h-8 w-8 items-center justify-center rounded border border-slate-700 bg-[#0D1014] text-slate-300 transition-colors hover:border-amber-500/50 hover:text-amber-300 shrink-0"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>Recharger</span>
+                  <Upload className="h-3.5 w-3.5" />
                 </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".scad,.stl,.3mf,text/plain,model/stl,model/3mf"
+                  onChange={(e) => {
+                    void handleImportInputChange(e);
+                  }}
+                  className="hidden"
+                />
 
-                <button
-                  type="button"
-                  onClick={() => handleSaveToDisk(code)}
-                  disabled={saving || !isDirty}
-                  title="Enregistrer sur disque"
-                  className={`flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    isDirty
-                      ? 'border-amber-500/60 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
-                      : 'border-slate-800 bg-[#0D1014] text-slate-500 cursor-default'
-                  }`}
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  <span>{saving ? '…' : 'Sauver'}</span>
-                </button>
+                {models.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete((v) => !v)}
+                    title="Supprimer ce projet"
+                    aria-label="Supprimer ce projet"
+                    className="flex h-8 w-8 items-center justify-center rounded border border-slate-700 bg-[#0D1014] text-slate-400 transition-colors hover:border-rose-500/50 hover:text-rose-300 shrink-0"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
 
               {creatingNew && (
@@ -545,34 +922,46 @@ export default function App() {
                 </form>
               )}
 
+              {confirmDelete && (
+                <div className="flex items-center justify-between rounded border border-rose-500/40 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  <span>Supprimer « {activeModelName} » ?</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleDeleteActiveModel();
+                      }}
+                      className="font-semibold text-rose-300 underline hover:text-white"
+                    >
+                      Confirmer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="text-slate-400 hover:text-white"
+                    >
+                      Annuler
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span className="truncate pr-2">
-                  BOSL2 intégré ·{' '}
-                  <span className={isDirty ? 'text-amber-400' : 'text-slate-400'}>
-                    {isDirty ? 'Modifié (non sauvé)' : 'Sync /models'}
-                  </span>
+                <span>
+                  {storageBackend === 'indexeddb'
+                    ? 'BOSL2 embarqué · IndexedDB navigateur'
+                    : 'BOSL2 embarqué · Mémoire session'}
                 </span>
-                <label className="flex items-center gap-1.5 cursor-pointer select-none shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={autoSync}
-                    onChange={(e) => setAutoSync(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-amber-500 cursor-pointer"
-                  />
-                  <span>Auto-sync</span>
-                </label>
+                <span className="font-mono tabular-nums text-slate-500">
+                  {models.length} projets
+                </span>
               </div>
 
-              {diskUpdateNotice && (
-                <div className="flex items-center justify-between rounded border border-sky-500/40 bg-sky-950/40 px-2.5 py-1.5 text-[11px] text-sky-200">
-                  <span>Le fichier sur disque a été mis à jour.</span>
-                  <button
-                    type="button"
-                    onClick={() => loadModelFromDisk(activeModelName)}
-                    className="font-semibold text-sky-300 underline hover:text-white"
-                  >
-                    Charger la version disque
-                  </button>
+              {importedAssetInCode && (
+                <div className="flex items-center justify-between text-[11px] text-amber-300/90">
+                  <span className="truncate font-mono">
+                    Maillage importé : {importedAssetInCode}
+                  </span>
                 </div>
               )}
 
@@ -611,6 +1000,10 @@ export default function App() {
                   onRevert={handleRevertAi}
                   lastSummary={aiSummary}
                   lastPrintNotes={aiPrintNotes}
+                  importedAssetInCode={importedAssetInCode}
+                  onReverseImportedAsset={handleReverseImportedAsset}
+                  getReferencedAssetsPayload={getReferencedAssetsPayload}
+                  onSwitchTab={setActiveTab}
                 />
               )}
               {activeTab === 'dfm' && (
@@ -658,14 +1051,38 @@ export default function App() {
             geometry={geometry}
             metrics={metrics}
             printer={printer}
-            modelName={activeModelName}
+            modelName={activeModelName || 'Chargement…'}
             compiling={compiling}
             compileError={compileError}
             onFixWithAi={handleFixCompileErrorWithAi}
             fixingWithAi={fixingWithAi}
           />
         </section>
+
+        {dragOver && (
+          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-amber-400 bg-[#0D1014]/85">
+            <p className="rounded-md border border-amber-500/40 bg-[#141920] px-4 py-2 text-sm font-medium text-amber-300">
+              Déposez un fichier .scad, .stl ou .3mf pour l’importer
+            </p>
+          </div>
+        )}
       </main>
+
+      {pendingImport && (
+        <ImportMeshModal
+          fileName={pendingImport.fileName}
+          parts={pendingImport.parts}
+          busyMode={importBusyMode}
+          error={importError}
+          onCancel={closePendingImport}
+          onImportRemix={(opts) => {
+            void handleConfirmImportRemix(opts);
+          }}
+          onImportReverseAi={(opts) => {
+            void handleConfirmImportReverseAi(opts);
+          }}
+        />
+      )}
     </div>
   );
 }

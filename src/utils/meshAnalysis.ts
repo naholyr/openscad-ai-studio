@@ -15,6 +15,15 @@ export function parseStlToZUpGeometry(stlText: string): THREE.BufferGeometry {
   return geom;
 }
 
+const OVERHANG_45_SIN = Math.SQRT1_2; // sin(45 deg)
+const OVERHANG_60_SIN = Math.sqrt(3) / 2; // sin(60 deg)
+
+const COLOR_UPWARD = new THREE.Color(0x94a3b8);
+const COLOR_SAFE = new THREE.Color(0x64748b);
+const COLOR_BED_BASE = new THREE.Color(0x475569);
+const COLOR_OVERHANG_WARN = new THREE.Color(0xf59e0b);
+const COLOR_OVERHANG_CRIT = new THREE.Color(0xef4444);
+
 export function analyzeZUpGeometry(geometry: THREE.BufferGeometry): MeshMetrics {
   const posAttr = geometry.getAttribute('position');
   if (!posAttr || posAttr.count === 0) {
@@ -30,6 +39,9 @@ export function analyzeZUpGeometry(geometry: THREE.BufferGeometry): MeshMetrics 
       openEdges: 0,
       minZ: 0,
       zGrounded: false,
+      overhangArea45Cm2: 0,
+      overhangArea60Cm2: 0,
+      overhangRatioPct: 0,
     };
   }
 
@@ -49,6 +61,8 @@ export function analyzeZUpGeometry(geometry: THREE.BufferGeometry): MeshMetrics 
 
   let signedVolume6 = 0;
   let totalArea2 = 0;
+  let overhang45Area2 = 0;
+  let overhang60Area2 = 0;
 
   // Quantized edge counting for watertightness check
   const edgeCounts = new Map<string, number>();
@@ -69,13 +83,27 @@ export function analyzeZUpGeometry(geometry: THREE.BufferGeometry): MeshMetrics 
     const x1 = arr[i1 * 3], y1 = arr[i1 * 3 + 1], z1 = arr[i1 * 3 + 2];
     const x2 = arr[i2 * 3], y2 = arr[i2 * 3 + 1], z2 = arr[i2 * 3 + 2];
 
-    // Cross product (p1 - p0) x (p2 - p0) for area
+    // Cross product (p1 - p0) x (p2 - p0) for area & outward face normal
     const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
     const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
     const cx = ay * bz - az * by;
     const cy = az * bx - ax * bz;
     const cz = ax * by - ay * bx;
-    totalArea2 += Math.sqrt(cx * cx + cy * cy + cz * cz);
+    const crossLen = Math.sqrt(cx * cx + cy * cy + cz * cz);
+    totalArea2 += crossLen;
+
+    // Overhang classification in Z-up print space (exclude faces resting flat on build plate Z=0)
+    if (crossLen > 1e-12) {
+      const nz = cz / crossLen;
+      const onBuildPlate = Math.max(z0, z1, z2) <= 0.05 && Math.min(z0, z1, z2) >= -0.05;
+      if (!onBuildPlate && nz < -OVERHANG_45_SIN) {
+        if (nz < -OVERHANG_60_SIN) {
+          overhang60Area2 += crossLen;
+        } else {
+          overhang45Area2 += crossLen;
+        }
+      }
+    }
 
     // Signed tetrahedron volume * 6 = p0 . (p1 x p2)
     const p1xp2x = y1 * z2 - z1 * y2;
@@ -100,6 +128,9 @@ export function analyzeZUpGeometry(geometry: THREE.BufferGeometry): MeshMetrics 
 
   const volumeMm3 = Math.abs(signedVolume6) / 6;
   const surfaceMm2 = totalArea2 / 2;
+  const overhang45Mm2 = overhang45Area2 / 2;
+  const overhang60Mm2 = overhang60Area2 / 2;
+  const totalOverhangMm2 = overhang45Mm2 + overhang60Mm2;
 
   return {
     triangleCount: triCount,
@@ -113,7 +144,63 @@ export function analyzeZUpGeometry(geometry: THREE.BufferGeometry): MeshMetrics 
     openEdges,
     minZ: bb.min.z,
     zGrounded: Math.abs(bb.min.z) <= 0.05,
+    overhangArea45Cm2: overhang45Mm2 / 100,
+    overhangArea60Cm2: overhang60Mm2 / 100,
+    overhangRatioPct: surfaceMm2 > 0 ? (totalOverhangMm2 / surfaceMm2) * 100 : 0,
   };
+}
+
+/**
+ * Populates a per-triangle `color` attribute on a non-indexed Z-up BufferGeometry
+ * highlighting print overhangs (>45° amber, >60° red) while excluding faces resting at Z=0.
+ */
+export function buildOverhangColoredGeometry(source: THREE.BufferGeometry): THREE.BufferGeometry {
+  const geom = source.index ? source.toNonIndexed() : source.clone();
+  const posAttr = geom.getAttribute('position');
+  if (!posAttr || posAttr.count === 0) return geom;
+
+  const arr = posAttr.array as Float32Array;
+  const colors = new Float32Array(posAttr.count * 3);
+  const triCount = Math.floor(posAttr.count / 3);
+
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 9;
+    const x0 = arr[base], y0 = arr[base + 1], z0 = arr[base + 2];
+    const x1 = arr[base + 3], y1 = arr[base + 4], z1 = arr[base + 5];
+    const x2 = arr[base + 6], y2 = arr[base + 7], z2 = arr[base + 8];
+
+    const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+    const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+    const cx = ay * bz - az * by;
+    const cy = az * bx - ax * bz;
+    const cz = ax * by - ay * bx;
+    const crossLen = Math.sqrt(cx * cx + cy * cy + cz * cz);
+
+    let col = COLOR_SAFE;
+    if (crossLen > 1e-12) {
+      const nz = cz / crossLen;
+      const onBuildPlate = Math.max(z0, z1, z2) <= 0.05 && Math.min(z0, z1, z2) >= -0.05;
+      if (onBuildPlate && nz < -0.001) {
+        col = COLOR_BED_BASE;
+      } else if (!onBuildPlate && nz < -OVERHANG_60_SIN) {
+        col = COLOR_OVERHANG_CRIT;
+      } else if (!onBuildPlate && nz < -OVERHANG_45_SIN) {
+        col = COLOR_OVERHANG_WARN;
+      } else if (nz > 0.25) {
+        col = COLOR_UPWARD;
+      }
+    }
+
+    for (let v = 0; v < 3; v++) {
+      const cOff = base + v * 3;
+      colors[cOff] = col.r;
+      colors[cOff + 1] = col.g;
+      colors[cOff + 2] = col.b;
+    }
+  }
+
+  geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return geom;
 }
 
 export function exportBinaryStl(geometry: THREE.BufferGeometry): Blob {

@@ -139,6 +139,34 @@ export function DfmExportPanel({
             </div>
 
             <div className="flex items-center justify-between py-2">
+              <span className="text-slate-400">Surplombs (&gt; 45°)</span>
+              <span
+                className={`flex items-center gap-1.5 font-mono tabular-nums ${
+                  metrics.overhangArea60Cm2 > 0.01
+                    ? 'text-rose-400'
+                    : metrics.overhangArea45Cm2 > 0.01
+                      ? 'text-amber-400'
+                      : 'text-emerald-400'
+                }`}
+              >
+                {metrics.overhangArea45Cm2 + metrics.overhangArea60Cm2 <= 0.01 ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>Aucun surplomb critique</span>
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    <span>
+                      {(metrics.overhangArea45Cm2 + metrics.overhangArea60Cm2).toFixed(2)} cm² (
+                      {metrics.overhangRatioPct.toFixed(1)}%)
+                    </span>
+                  </>
+                )}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between py-2">
               <span className="text-slate-400">Volume plein / Surface</span>
               <span className="font-mono tabular-nums text-slate-200">
                 {metrics.volumeCm3.toFixed(2)} cm³ · {metrics.surfaceAreaCm2.toFixed(1)} cm²

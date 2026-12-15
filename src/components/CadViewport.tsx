@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  AlertTriangle,
   Box,
   ChevronDown,
   ChevronUp,
@@ -11,6 +12,7 @@ import {
   Maximize2,
   Scissors,
 } from 'lucide-react';
+import { buildOverhangColoredGeometry } from '../utils/meshAnalysis';
 import type {
   CameraPreset,
   MaterialPreset,
@@ -179,6 +181,14 @@ function buildMaterialForPreset(
         side,
         clippingPlanes,
       });
+    case 'overhangs':
+      return new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.48,
+        metalness: 0.04,
+        side,
+        clippingPlanes,
+      });
     case 'normals':
       return new THREE.MeshNormalMaterial({
         side,
@@ -212,6 +222,11 @@ const MATERIAL_OPTIONS: Array<{ id: MaterialPreset; label: string; swatch: strin
   { id: 'pla_slate', label: 'PLA Gris', swatch: '#94A3B8' },
   { id: 'petg_cyan', label: 'PETG Cyan', swatch: '#0EA5E9' },
   { id: 'machined_alu', label: 'Alu usiné', swatch: '#CBD5E1' },
+  {
+    id: 'overhangs',
+    label: 'Surplombs >45°',
+    swatch: 'linear-gradient(135deg,#ef4444 0%,#f59e0b 52%,#64748b 100%)',
+  },
   { id: 'normals', label: 'Normales', swatch: 'linear-gradient(135deg,#f43f5e,#22c55e,#3b82f6)' },
   { id: 'wireframe', label: 'Filaire', swatch: '#38BDF8' },
   { id: 'xray', label: 'Rayons X', swatch: '#0284C7' },
@@ -230,6 +245,7 @@ export function CadViewport({
   const mountRef = useRef<HTMLDivElement | null>(null);
 
   const [materialPreset, setMaterialPreset] = useState<MaterialPreset>('pla_amber');
+  const lastStandardPresetRef = useRef<MaterialPreset>('pla_amber');
   const [showBed, setShowBed] = useState(true);
   const [showBounds, setShowBounds] = useState(false);
   const [sectionEnabled, setSectionEnabled] = useState(false);
@@ -237,6 +253,22 @@ export function CadViewport({
   const [sectionRatio, setSectionRatio] = useState(0.5);
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [contextLost, setContextLost] = useState(false);
+
+  const selectMaterialPreset = (next: MaterialPreset) => {
+    if (next !== 'overhangs') {
+      lastStandardPresetRef.current = next;
+    }
+    setMaterialPreset(next);
+  };
+
+  const toggleOverhangsMode = () => {
+    if (materialPreset === 'overhangs') {
+      setMaterialPreset(lastStandardPresetRef.current);
+    } else {
+      lastStandardPresetRef.current = materialPreset;
+      setMaterialPreset('overhangs');
+    }
+  };
 
   // Refs bridging React state into the stable WebGL scene without tearing down canvas
   const sceneRefs = useRef<{
@@ -725,7 +757,8 @@ export function CadViewport({
         materialPreset,
         sectionEnabled ? refs.sectionPlane : null,
       );
-      const mesh = new THREE.Mesh(geometry.clone(), mat);
+      const meshGeom = buildOverhangColoredGeometry(geometry);
+      const mesh = new THREE.Mesh(meshGeom, mat);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       refs.cadGroup.add(mesh);
@@ -797,6 +830,45 @@ export function CadViewport({
           </>
         )}
       </div>
+
+      {/* Overhang color legend when overhang inspection mode is active */}
+      {materialPreset === 'overhangs' && geometry && (
+        <div className="pointer-events-none absolute top-12 md:top-3.5 right-4 z-10 w-56 rounded-md border border-slate-700/80 bg-[#141920]/95 px-3 py-2 text-[11px] text-slate-200">
+          <div className="font-semibold text-slate-100">Surplombs d’impression</div>
+          <div className="mt-1.5 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-slate-300">
+                <span className="h-2.5 w-2.5 rounded-xs bg-rose-500 shrink-0" />
+                <span>&gt; 60° (supports)</span>
+              </span>
+              <span className="font-mono tabular-nums text-rose-300">
+                {metrics ? `${metrics.overhangArea60Cm2.toFixed(2)} cm²` : '—'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-slate-300">
+                <span className="h-2.5 w-2.5 rounded-xs bg-amber-500 shrink-0" />
+                <span>45° – 60° (limite)</span>
+              </span>
+              <span className="font-mono tabular-nums text-amber-300">
+                {metrics ? `${metrics.overhangArea45Cm2.toFixed(2)} cm²` : '—'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-slate-400">
+                <span className="h-2.5 w-2.5 rounded-xs bg-slate-500 shrink-0" />
+                <span>≤ 45° / plateau</span>
+              </span>
+              <span className="font-mono text-slate-400">OK</span>
+            </div>
+          </div>
+          {metrics && metrics.overhangArea45Cm2 + metrics.overhangArea60Cm2 === 0 && (
+            <div className="mt-1.5 border-t border-slate-800 pt-1 text-emerald-400">
+              Imprimable sans support
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Initial / Empty Compile Indicator */}
       {!geometry && compiling && (
@@ -913,6 +985,20 @@ export function CadViewport({
                   <Scissors className="h-3.5 w-3.5" />
                   <span>Coupe</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={toggleOverhangsMode}
+                  title="Détecter les angles de surplomb > 45°"
+                  className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    materialPreset === 'overhangs'
+                      ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
+                      : 'border-slate-800 bg-[#0D1014] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  <span>Surplombs</span>
+                </button>
               </div>
             </div>
 
@@ -924,7 +1010,7 @@ export function CadViewport({
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setMaterialPreset(opt.id)}
+                    onClick={() => selectMaterialPreset(opt.id)}
                     className={`flex items-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
                       materialPreset === opt.id
                         ? 'bg-slate-800 text-white'
