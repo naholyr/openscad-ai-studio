@@ -538,6 +538,55 @@ cuboid([largeur, profondeur, hauteur], rounding=rayon, edges="Z", anchor=BOTTOM)
   return created;
 }
 
+export async function renameProject(
+  oldName: string,
+  rawNewName: string,
+): Promise<{ project: StoredProject; models: ModelSummary[] }> {
+  const normalized = normalizeModelName(rawNewName);
+  if (!normalized) {
+    throw new Error('Nom invalide. Utilisez uniquement lettres, chiffres, _ ou -.');
+  }
+
+  const existing = memoryProjects.get(oldName) ?? (await getProject(oldName));
+  if (!existing) {
+    throw new Error('Projet introuvable.');
+  }
+
+  if (normalized === oldName) {
+    return { project: existing, models: await listProjects() };
+  }
+
+  const collision = await getProject(normalized);
+  if (collision) {
+    throw new Error('Un projet portant ce nom existe déjà.');
+  }
+
+  const renamed: StoredProject = {
+    ...existing,
+    name: normalized,
+    updatedAt: Date.now(),
+  };
+
+  memoryProjects.delete(oldName);
+  memoryProjects.set(normalized, renamed);
+  if (memoryActiveName === oldName) {
+    memoryActiveName = normalized;
+  }
+
+  const db = await openDatabase();
+  if (db) {
+    const tx = db.transaction([STORE_PROJECTS, STORE_META], 'readwrite');
+    const pStore = tx.objectStore(STORE_PROJECTS);
+    pStore.delete(oldName);
+    pStore.put(renamed);
+    tx.objectStore(STORE_META).put({ key: META_ACTIVE_KEY, value: normalized });
+    await txDone(tx);
+  }
+
+  const models = await listProjects();
+  return { project: renamed, models };
+}
+
 export async function deleteProject(name: string): Promise<ModelSummary[]> {
   const current = await listProjects();
   if (current.length <= 1) {

@@ -4,6 +4,7 @@ import {
   Check,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Plus,
   Trash2,
   Upload,
@@ -28,7 +29,10 @@ import {
   geometryToBinaryStlBuffer,
   mergeMeshParts,
   parseImportedMeshFile,
+  renderBooleanDiffPreviews,
+  renderGeneratedIsoComparisonSnapshot,
   renderMultiviewSnapshots,
+  sliceGeometryToOpenScad,
   type ParsedMeshPart,
 } from './utils/meshImport';
 import { parseScadParams, updateScadParam } from './utils/scadParams';
@@ -39,19 +43,28 @@ import {
   getMeshAsset,
   getProject,
   initProjectStore,
+  listMeshAssets,
   listProjects,
   normalizeAssetName,
   normalizeModelName,
+  renameProject,
   saveMeshAsset,
   saveProject,
   setActiveProjectName,
 } from './utils/modelStorage';
 import type {
+  AiTokenUsage,
+  BooleanDiffControlReport,
+  BooleanDiffSnapshots,
   CompileAsset,
   CompileResult,
+  ConversionProgressStep,
   MeshMetrics,
   ModelSummary,
+  PendingDiffReview,
   PrinterProfile,
+  ReverseProgressState,
+  StoredAssetSummary,
   WorkspaceTab,
 } from './types/cad';
 
@@ -83,17 +96,39 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function addTokenUsage(a: AiTokenUsage, b?: AiTokenUsage): AiTokenUsage {
+  if (!b) return a;
+  return {
+    promptTokens: a.promptTokens + (b.promptTokens ?? 0),
+    thoughtsTokens: a.thoughtsTokens + (b.thoughtsTokens ?? 0),
+    outputTokens: a.outputTokens + (b.outputTokens ?? 0),
+    totalTokens: a.totalTokens + (b.totalTokens ?? 0),
+  };
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('editor');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const [models, setModels] = useState<ModelSummary[]>([]);
+  const [meshAssets, setMeshAssets] = useState<StoredAssetSummary[]>([]);
   const [activeModelName, setActiveModelName] = useState<string>('');
   const [code, setCode] = useState<string>('');
   const [storageBackend, setStorageBackend] = useState<'indexeddb' | 'memory'>('indexeddb');
 
   const [creatingNew, setCreatingNew] = useState(false);
   const [newModelName, setNewModelName] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [renameModelName, setRenameModelName] = useState('');
   const [ioStatus, setIoStatus] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -101,7 +136,7 @@ export default function App() {
     fileName: string;
     parts: ParsedMeshPart[];
   } | null>(null);
-  const [importBusyMode, setImportBusyMode] = useState<'remix' | 'reverse' | null>(null);
+  const [importBusyMode, setImportBusyMode] = useState<'remix' | 'reverse' | 'slice' | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
@@ -119,6 +154,11 @@ export default function App() {
   const [aiSummary, setAiSummary] = useState<string | null>(null);
   const [aiPrintNotes, setAiPrintNotes] = useState<string | null>(null);
   const [fixingWithAi, setFixingWithAi] = useState(false);
+  const [reverseProgress, setReverseProgress] = useState<ReverseProgressState | null>(null);
+  const [pendingDiffReview, setPendingDiffReview] = useState<PendingDiffReview | null>(null);
+  const [fixingDiff, setFixingDiff] = useState(false);
+  const [comparingDiff, setComparingDiff] = useState(false);
+  const [importDiffResolvedNotice, setImportDiffResolvedNotice] = useState<string | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
   const compileIdRef = useRef(0);
@@ -237,6 +277,11 @@ export default function App() {
         setAiSummary(activeProject.aiSummary ?? null);
         setAiPrintNotes(activeProject.aiPrintNotes ?? null);
         triggerCompile(activeProject.code);
+        listMeshAssets()
+          .then((assetsList) => {
+            if (!cancelled) setMeshAssets(assetsList);
+          })
+          .catch(() => undefined);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -312,7 +357,12 @@ export default function App() {
         setAiSummary(found.aiSummary ?? null);
         setAiPrintNotes(found.aiPrintNotes ?? null);
         setAiPrevCode(null);
+        setPendingDiffReview(null);
+        setReverseProgress(null);
+        setImportDiffResolvedNotice(null);
         setConfirmDelete(false);
+        setRenaming(false);
+        setRenameModelName('');
         setIoStatus(null);
         triggerCompile(found.code);
       } catch (err) {
@@ -331,6 +381,8 @@ export default function App() {
       const updatedList = await listProjects();
       setCreatingNew(false);
       setNewModelName('');
+      setRenaming(false);
+      setRenameModelName('');
       setModels(updatedList);
       setActiveModelName(created.name);
       setCode(created.code);
@@ -344,6 +396,23 @@ export default function App() {
     }
   };
 
+  const handleRenameModel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = renameModelName.trim();
+    if (!raw || !activeModelName) return;
+    try {
+      await saveQueueRef.current.catch(() => undefined);
+      const { project, models: updatedList } = await renameProject(activeModelName, raw);
+      setModels(updatedList);
+      setActiveModelName(project.name);
+      setRenaming(false);
+      setRenameModelName('');
+      setIoStatus(null);
+    } catch (err) {
+      setIoStatus(err instanceof Error ? err.message : 'Impossible de renommer le projet.');
+    }
+  };
+
   const closePendingImport = useCallback(() => {
     if (pendingImport) {
       for (const p of pendingImport.parts) {
@@ -353,6 +422,9 @@ export default function App() {
     setPendingImport(null);
     setImportBusyMode(null);
     setImportError(null);
+    setImportDiffResolvedNotice(null);
+    setPendingDiffReview(null);
+    setReverseProgress(null);
   }, [pendingImport]);
 
   const handleIncomingFile = async (file: File) => {
@@ -388,6 +460,9 @@ export default function App() {
         const parts = await parseImportedMeshFile(file);
         setImportError(null);
         setImportBusyMode(null);
+        setPendingDiffReview(null);
+        setImportDiffResolvedNotice(null);
+        setReverseProgress(null);
         setPendingImport({ fileName: file.name, parts });
       } catch (err) {
         setIoStatus(err instanceof Error ? err.message : 'Échec lecture fichier 3D.');
@@ -432,14 +507,30 @@ export default function App() {
   };
 
   const createUniqueProjectName = async (rawStem: string): Promise<string> => {
-    const base = normalizeModelName(rawStem) ?? `modele_${Date.now()}.scad`;
-    let candidate = base;
-    if (await getProject(candidate)) {
-      const stem = candidate.replace(/\.scad$/i, '');
-      candidate = `${stem}_${Date.now().toString().slice(-4)}.scad`;
+    const cleanedStem = (normalizeModelName(rawStem) ?? `modele_${Date.now()}.scad`)
+      .replace(/\.scad$/i, '')
+      .slice(0, 56);
+    let candidate = `${cleanedStem}.scad`;
+    let counter = 2;
+    while (await getProject(candidate)) {
+      const suffix = `_${counter}`;
+      candidate = `${cleanedStem.slice(0, 64 - suffix.length)}${suffix}.scad`;
+      counter++;
     }
     return candidate;
   };
+
+  const buildConversionStem = useCallback(
+    (assetName: string) => {
+      const activeStem = activeModelName
+        ? activeModelName
+            .replace(/\.scad$/i, '')
+            .replace(/_remix(?:_(\d+))?$/i, (_m, n: string | undefined) => (n ? `_${n}` : ''))
+        : '';
+      return activeStem || assetName.replace(/\.stl$/i, '') || 'modele';
+    },
+    [activeModelName],
+  );
 
   const handleConfirmImportRemix = async ({
     selectedIndex,
@@ -477,6 +568,7 @@ export default function App() {
         dimensions: metricsInfo.dimensions,
         createdAt: Date.now(),
       });
+      listMeshAssets().then(setMeshAssets).catch(() => undefined);
 
       const remixScad = buildBooleanRemixTemplate(assetName, metricsInfo.dimensions);
       const projectName = await createUniqueProjectName(
@@ -504,41 +596,805 @@ export default function App() {
 
   const runReverseEngineeringApi = useCallback(
     async (geom: THREE.BufferGeometry, sourceLabel: string, targetFileName: string, hint: string) => {
+      const startedAt = Date.now();
+      const emptyUsage: AiTokenUsage = {
+        promptTokens: 0,
+        thoughtsTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      };
+
+      const upsertStep = (
+        steps: ConversionProgressStep[],
+        nextStep: ConversionProgressStep,
+      ): ConversionProgressStep[] => {
+        const idx = steps.findIndex((s) => s.id === nextStep.id);
+        if (idx === -1) return [...steps, nextStep];
+        const copy = [...steps];
+        copy[idx] = nextStep;
+        return copy;
+      };
+
+      setPendingDiffReview(null);
+      setImportDiffResolvedNotice(null);
+      setReverseProgress({
+        startedAt,
+        aiCallsCount: 0,
+        totalUsage: emptyUsage,
+        steps: [
+          {
+            id: 'local_analyze',
+            label: 'Extraction géométrique (étages Z, cloisons, cavités)',
+            owner: 'local',
+            status: 'running',
+            detail: 'Découpage du maillage et calcul de la signature 3D…',
+          },
+          {
+            id: 'local_render',
+            label: 'Rendu des 5 vues techniques (altitude Z, isos, rayons X)',
+            owner: 'local',
+            status: 'pending',
+          },
+        ],
+      });
+
+      // Yield a frame so the modal/panel renders the active local step immediately
+      await new Promise((r) => window.setTimeout(r, 20));
+
       geom.computeBoundingBox();
       if (!geom.attributes.normal) {
         geom.computeVertexNormals();
       }
+      const tAnalyze0 = performance.now();
       const report = extractReverseGeometryReport(geom, sourceLabel);
-      const snapshots = renderMultiviewSnapshots(geom);
+      const tAnalyzeMs = performance.now() - tAnalyze0;
+      const totalCavities = report.tiers.reduce((acc, t) => acc + t.cavities.length, 0);
 
-      const res = await fetch('/api/ai/generate-scad', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'reverse',
-          prompt: hint,
-          fileName: targetFileName,
-          geometryReport: report,
-          images: snapshots,
-        }),
-      });
-      const data = (await res.json()) as {
-        scadCode?: string;
+      let sourceStlBase64: string | undefined;
+      try {
+        const stlBuf = await geometryToBinaryStlBuffer(geom);
+        if (stlBuf.byteLength > 84 && stlBuf.byteLength <= 6 * 1024 * 1024) {
+          sourceStlBase64 = arrayBufferToBase64(stlBuf);
+        }
+      } catch {
+        // Non-blocking: diff control falls back cleanly if STL serialization fails
+      }
+
+      setReverseProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              steps: upsertStep(
+                upsertStep(prev.steps, {
+                  id: 'local_analyze',
+                  label: 'Extraction géométrique (étages Z, cloisons, cavités)',
+                  owner: 'local',
+                  status: 'done',
+                  elapsedMs: tAnalyzeMs,
+                  detail: `${report.tiers.length} étages Z · ${totalCavities} cavités · ${report.triangleCount.toLocaleString('fr-FR')} tri.`,
+                }),
+                {
+                  id: 'local_render',
+                  label: 'Rendu des 5 vues techniques (altitude Z, isos, rayons X)',
+                  owner: 'local',
+                  status: 'running',
+                  detail: 'Génération WebGL 960×720 + grille graduée en mm…',
+                },
+              ),
+            }
+          : prev,
+      );
+
+      await new Promise((r) => window.setTimeout(r, 20));
+
+      const tRender0 = performance.now();
+      const snapshots = renderMultiviewSnapshots(geom);
+      const tRenderMs = performance.now() - tRender0;
+
+      setReverseProgress((prev) =>
+        prev
+          ? {
+              ...prev,
+              steps: upsertStep(prev.steps, {
+                id: 'local_render',
+                label: 'Rendu des 5 vues techniques (altitude Z, isos, rayons X)',
+                owner: 'local',
+                status: 'done',
+                elapsedMs: tRenderMs,
+                detail: `${snapshots.length} captures PNG 960×720 prêtes`,
+              }),
+            }
+          : prev,
+      );
+
+      type ReverseJobResult = {
+        scadCode: string;
         summary?: string;
         printNotes?: string;
+        modelUsed?: string;
+        aiCallsCount?: number;
+        totalUsage?: AiTokenUsage;
+        fidelity?: { iouPct: number; volumeRatioPct: number; passed: boolean };
+        diffControl?: BooleanDiffControlReport;
+      };
+
+      type AiJobPollResponse = {
+        jobId: string;
+        status: 'running' | 'done' | 'error';
+        estimatedInputTokens?: number;
+        aiCallsCount?: number;
+        totalUsage?: AiTokenUsage;
+        steps?: ConversionProgressStep[];
+        result?: ReverseJobResult;
         error?: string;
       };
-      if (!res.ok || !data.scadCode) {
-        throw new Error(data.error ?? `Erreur HTTP ${res.status}`);
-      }
-      return {
-        scadCode: data.scadCode,
-        summary: data.summary ?? '',
-        printNotes: data.printNotes ?? '',
-        snapshotCount: snapshots.length,
+
+      const markRunningStepsError = (errMsg: string) => {
+        setReverseProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                steps: prev.steps.map((s) =>
+                  s.status === 'running' ? { ...s, status: 'error', detail: errMsg } : s,
+                ),
+              }
+            : prev,
+        );
       };
+
+      try {
+        const res = await fetch('/api/ai/generate-scad', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'reverse',
+            prompt: hint,
+            fileName: targetFileName,
+            geometryReport: report,
+            sourceStlBase64,
+            images: snapshots,
+            async: true,
+          }),
+        });
+
+        const startData = (await res.json()) as {
+          jobId?: string;
+          estimatedInputTokens?: number;
+          error?: string;
+        };
+        if (!res.ok || !startData.jobId) {
+          throw new Error(startData.error ?? `Erreur HTTP ${res.status}`);
+        }
+
+        const jobId = startData.jobId;
+        if (startData.estimatedInputTokens && startData.estimatedInputTokens > 0) {
+          setReverseProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  estimatedInputTokens: startData.estimatedInputTokens,
+                  aiCallsCount: Math.max(prev.aiCallsCount, 1),
+                }
+              : prev,
+          );
+        }
+
+        let consecutivePollErrors = 0;
+        let finalResult: ReverseJobResult | null = null;
+
+        while (true) {
+          await new Promise((r) => window.setTimeout(r, 750));
+
+          let pollRes: Response;
+          try {
+            pollRes = await fetch(`/api/ai/jobs/${encodeURIComponent(jobId)}`, {
+              cache: 'no-store',
+            });
+          } catch (netErr) {
+            consecutivePollErrors++;
+            if (consecutivePollErrors >= 6) {
+              throw netErr instanceof Error
+                ? netErr
+                : new Error('Connexion au serveur perdue pendant la conversion.');
+            }
+            continue;
+          }
+
+          if (!pollRes.ok) {
+            if (pollRes.status === 404) {
+              throw new Error('La tâche serveur a expiré ou le serveur a redémarré.');
+            }
+            consecutivePollErrors++;
+            if (consecutivePollErrors >= 5) {
+              throw new Error(`Erreur de suivi serveur HTTP ${pollRes.status}`);
+            }
+            continue;
+          }
+
+          consecutivePollErrors = 0;
+          const job = (await pollRes.json()) as AiJobPollResponse;
+
+          setReverseProgress((prev) => {
+            if (!prev) return prev;
+            let nextSteps = prev.steps;
+            if (Array.isArray(job.steps)) {
+              for (const s of job.steps) {
+                nextSteps = upsertStep(nextSteps, s);
+              }
+            }
+            return {
+              ...prev,
+              estimatedInputTokens: job.estimatedInputTokens ?? prev.estimatedInputTokens,
+              aiCallsCount: job.aiCallsCount ?? prev.aiCallsCount,
+              totalUsage: job.totalUsage ?? prev.totalUsage,
+              steps: nextSteps,
+            };
+          });
+
+          if (job.status === 'done') {
+            if (!job.result?.scadCode) {
+              throw new Error('La tâche IA s’est terminée sans script OpenSCAD exploitable.');
+            }
+            finalResult = job.result;
+            break;
+          }
+
+          if (job.status === 'error') {
+            throw new Error(job.error ?? 'Erreur pendant la conversion IA.');
+          }
+        }
+
+        let diffPreviews: BooleanDiffSnapshots | undefined;
+        if (finalResult.diffControl?.hasDeviations) {
+          diffPreviews = renderBooleanDiffPreviews(geom, {
+            generatedStlBase64: finalResult.diffControl.generatedStlBase64,
+            missingStlBase64: finalResult.diffControl.missingStlBase64,
+            extraStlBase64: finalResult.diffControl.extraStlBase64,
+          });
+        }
+
+        return {
+          scadCode: finalResult.scadCode,
+          summary: finalResult.summary ?? '',
+          printNotes: finalResult.printNotes ?? '',
+          snapshotCount: snapshots.length,
+          modelUsed: finalResult.modelUsed,
+          fidelity: finalResult.fidelity,
+          diffControl: finalResult.diffControl,
+          diffPreviews,
+          sourceReport: report,
+          sourceSnapshots: snapshots,
+          sourceStlBase64,
+          aiCallsCount: finalResult.aiCallsCount,
+          totalUsage: finalResult.totalUsage,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erreur pendant la conversion IA.';
+        markRunningStepsError(msg);
+        throw err instanceof Error ? err : new Error(msg);
+      }
     },
     [],
+  );
+
+  const runDiffCorrectionApi = useCallback(
+    async (review: PendingDiffReview) => {
+      setFixingDiff(true);
+      setImportError(null);
+
+      const baseCalls = reverseProgress?.aiCallsCount ?? 0;
+      const baseUsage: AiTokenUsage = reverseProgress?.totalUsage ?? {
+        promptTokens: 0,
+        thoughtsTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      };
+      const stepSuffix = review.passNumber > 1 ? `_p${review.passNumber}` : '';
+      const initialStepId = `ai_diff_correct${stepSuffix}`;
+
+      const upsertStep = (
+        steps: ConversionProgressStep[],
+        nextStep: ConversionProgressStep,
+      ): ConversionProgressStep[] => {
+        const idx = steps.findIndex((s) => s.id === nextStep.id);
+        if (idx === -1) return [...steps, nextStep];
+        const copy = [...steps];
+        copy[idx] = nextStep;
+        return copy;
+      };
+
+      setReverseProgress((prev) => {
+        const base = prev ?? {
+          startedAt: Date.now(),
+          aiCallsCount: baseCalls,
+          totalUsage: baseUsage,
+          steps: [],
+        };
+        return {
+          ...base,
+          aiCallsCount: baseCalls + 1,
+          steps: upsertStep(base.steps, {
+            id: initialStepId,
+            label: 'Correction IA ciblée sur diffs booléens (étape 6)',
+            owner: 'ai',
+            status: 'running',
+            detail: 'Envoi des 2 diffs booléens (Avant−Après & Après−Avant) à Gemini…',
+          }),
+        };
+      });
+
+      const markRunningStepsError = (errMsg: string) => {
+        setReverseProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                steps: prev.steps.map((s) =>
+                  s.status === 'running' ? { ...s, status: 'error', detail: errMsg } : s,
+                ),
+              }
+            : prev,
+        );
+      };
+
+      type DiffJobResult = {
+        scadCode: string;
+        summary?: string;
+        printNotes?: string;
+        modelUsed?: string;
+        aiCallsCount?: number;
+        totalUsage?: AiTokenUsage;
+        diffControl?: BooleanDiffControlReport;
+      };
+
+      type DiffPollResponse = {
+        jobId: string;
+        status: 'running' | 'done' | 'error';
+        estimatedInputTokens?: number;
+        aiCallsCount?: number;
+        totalUsage?: AiTokenUsage;
+        steps?: ConversionProgressStep[];
+        result?: DiffJobResult;
+        error?: string;
+      };
+
+      try {
+        const imagesPayload: Array<{ label: string; dataUrl: string }> = [];
+        if (review.previews.missingImageDataUrl) {
+          imagesPayload.push({
+            label: 'Diff 1 : Avant − Après (matière manquante en orange)',
+            dataUrl: review.previews.missingImageDataUrl,
+          });
+        }
+        if (review.previews.extraImageDataUrl) {
+          imagesPayload.push({
+            label: 'Diff 2 : Après − Avant (matière en trop en cyan)',
+            dataUrl: review.previews.extraImageDataUrl,
+          });
+        }
+        if (review.sourceSnapshots[0]) {
+          imagesPayload.push({
+            label: `Modèle original ("Avant") — ${review.sourceSnapshots[0].label}`,
+            dataUrl: review.sourceSnapshots[0].dataUrl,
+          });
+        }
+        if (review.sourceSnapshots[1]) {
+          imagesPayload.push({
+            label: `Modèle original ("Avant") — ${review.sourceSnapshots[1].label}`,
+            dataUrl: review.sourceSnapshots[1].dataUrl,
+          });
+        }
+        const generatedIsoSnap = renderGeneratedIsoComparisonSnapshot(
+          review.diffControl.generatedStlBase64,
+        );
+        if (generatedIsoSnap) {
+          imagesPayload.push(generatedIsoSnap);
+        }
+
+        const res = await fetch('/api/ai/generate-scad', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'diff_correct',
+            currentCode: review.scadCode,
+            fileName: review.projectName,
+            geometryReport: review.sourceReport,
+            sourceStlBase64: review.sourceStlBase64,
+            diffControl: review.diffControl,
+            images: imagesPayload,
+            async: true,
+          }),
+        });
+
+        const startData = (await res.json()) as {
+          jobId?: string;
+          estimatedInputTokens?: number;
+          error?: string;
+        };
+        if (!res.ok || !startData.jobId) {
+          throw new Error(startData.error ?? `Erreur HTTP ${res.status}`);
+        }
+
+        let consecutivePollErrors = 0;
+        let finalResult: DiffJobResult | null = null;
+
+        while (true) {
+          await new Promise((r) => window.setTimeout(r, 750));
+
+          let pollRes: Response;
+          try {
+            pollRes = await fetch(`/api/ai/jobs/${encodeURIComponent(startData.jobId)}`, {
+              cache: 'no-store',
+            });
+          } catch (netErr) {
+            consecutivePollErrors++;
+            if (consecutivePollErrors >= 6) {
+              throw netErr instanceof Error
+                ? netErr
+                : new Error('Connexion au serveur perdue pendant la correction.');
+            }
+            continue;
+          }
+
+          if (!pollRes.ok) {
+            if (pollRes.status === 404) {
+              throw new Error('La tâche serveur a expiré ou le serveur a redémarré.');
+            }
+            consecutivePollErrors++;
+            if (consecutivePollErrors >= 5) {
+              throw new Error(`Erreur de suivi serveur HTTP ${pollRes.status}`);
+            }
+            continue;
+          }
+
+          consecutivePollErrors = 0;
+          const job = (await pollRes.json()) as DiffPollResponse;
+
+          setReverseProgress((prev) => {
+            if (!prev) return prev;
+            let nextSteps = prev.steps;
+            if (Array.isArray(job.steps)) {
+              for (const s of job.steps) {
+                const scopedStep = stepSuffix ? { ...s, id: `${s.id}${stepSuffix}` } : s;
+                nextSteps = upsertStep(nextSteps, scopedStep);
+              }
+            }
+            return {
+              ...prev,
+              estimatedInputTokens: job.estimatedInputTokens ?? prev.estimatedInputTokens,
+              aiCallsCount: baseCalls + (job.aiCallsCount ?? 0),
+              totalUsage: addTokenUsage(baseUsage, job.totalUsage),
+              steps: nextSteps,
+            };
+          });
+
+          if (job.status === 'done') {
+            if (!job.result?.scadCode) {
+              throw new Error('La correction IA s’est terminée sans script OpenSCAD exploitable.');
+            }
+            finalResult = job.result;
+            break;
+          }
+
+          if (job.status === 'error') {
+            throw new Error(job.error ?? 'Erreur pendant la correction étape 6.');
+          }
+        }
+
+        const nextDiff = finalResult.diffControl;
+        if (nextDiff?.regressedFromCm3 !== undefined) {
+          setPendingDiffReview({
+            ...review,
+            diffControl: {
+              ...review.diffControl,
+              regressedFromCm3: nextDiff.regressedFromCm3,
+            },
+          });
+          return {
+            hasDeviations: true,
+            regressedFromCm3: nextDiff.regressedFromCm3,
+            missingVolumeCm3: nextDiff.missingVolumeCm3,
+            extraVolumeCm3: nextDiff.extraVolumeCm3,
+            aiCallsCount: finalResult.aiCallsCount,
+            totalUsage: finalResult.totalUsage,
+          };
+        }
+
+        const nextSummary = finalResult.summary ?? review.summary;
+        const nextPrintNotes = finalResult.printNotes ?? review.printNotes;
+        await saveProject(review.projectName, finalResult.scadCode, {
+          summary: nextSummary,
+          printNotes: nextPrintNotes,
+        });
+        const updatedList = await listProjects();
+        setModels(updatedList);
+        setActiveModelName(review.projectName);
+        setAiPrevCode(review.scadCode);
+        setCode(finalResult.scadCode);
+        setAiSummary(nextSummary);
+        setAiPrintNotes(nextPrintNotes);
+        triggerCompile(finalResult.scadCode);
+
+        if (nextDiff?.hasDeviations) {
+          const { STLLoader } = await import('three/examples/jsm/loaders/STLLoader.js');
+          const loader = new STLLoader();
+          const srcGeom = loader.parse(base64ToArrayBuffer(review.sourceStlBase64));
+          try {
+            const nextPreviews = renderBooleanDiffPreviews(srcGeom, {
+              generatedStlBase64: nextDiff.generatedStlBase64,
+              missingStlBase64: nextDiff.missingStlBase64,
+              extraStlBase64: nextDiff.extraStlBase64,
+            });
+            setPendingDiffReview({
+              ...review,
+              scadCode: finalResult.scadCode,
+              summary: nextSummary,
+              printNotes: nextPrintNotes,
+              diffControl: nextDiff,
+              previews: nextPreviews,
+              passNumber: review.passNumber + 1,
+            });
+          } finally {
+            srcGeom.dispose();
+          }
+        } else {
+          setPendingDiffReview(null);
+          if (pendingImport) {
+            setImportDiffResolvedNotice(
+              'Diffs booléens conformes : rien ne dépasse — mission accomplie !',
+            );
+          }
+        }
+
+        return {
+          hasDeviations: Boolean(nextDiff?.hasDeviations),
+          missingVolumeCm3: nextDiff?.missingVolumeCm3,
+          extraVolumeCm3: nextDiff?.extraVolumeCm3,
+          aiCallsCount: finalResult.aiCallsCount,
+          totalUsage: finalResult.totalUsage,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Échec de la correction étape 6.';
+        markRunningStepsError(msg);
+        if (pendingImport) {
+          setImportError(msg);
+        }
+        throw err instanceof Error ? err : new Error(msg);
+      } finally {
+        setFixingDiff(false);
+      }
+    },
+    [pendingImport, reverseProgress, triggerCompile],
+  );
+
+  const handleCompareWithReference = useCallback(
+    async (refKey: string) => {
+      if (!activeModelName || !code.trim()) {
+        throw new Error('Aucun script actif à comparer.');
+      }
+      setComparingDiff(true);
+      setImportError(null);
+      setImportDiffResolvedNotice(null);
+      setPendingDiffReview(null);
+
+      const startedAt = Date.now();
+      const emptyUsage: AiTokenUsage = {
+        promptTokens: 0,
+        thoughtsTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      };
+      const isAsset = refKey.startsWith('asset:');
+      const refName = refKey.replace(/^(asset|project):/, '');
+      const stepId = 'local_diff_resume';
+      const stepLabel = `Contrôle diff booléen 3D vs ${refName}`;
+
+      setReverseProgress({
+        startedAt,
+        aiCallsCount: 0,
+        totalUsage: emptyUsage,
+        steps: [
+          {
+            id: stepId,
+            label: stepLabel,
+            owner: 'local',
+            status: 'running',
+            detail: 'Préparation des géométries et calcul OpenSCAD CGAL…',
+          },
+        ],
+      });
+
+      let sourceGeom: THREE.BufferGeometry | null = null;
+      try {
+        let sourceStlBase64: string | undefined;
+        let sourceScadCode: string | undefined;
+        let sourceAssets: Array<{ name: string; stlBase64: string }> | undefined;
+
+        const { STLLoader } = await import('three/examples/jsm/loaders/STLLoader.js');
+        const loader = new STLLoader();
+
+        if (isAsset) {
+          const asset = await getMeshAsset(refName);
+          if (!asset) {
+            throw new Error(`Maillage STL « ${refName} » introuvable dans IndexedDB.`);
+          }
+          if (asset.stlBuffer.byteLength > 8 * 1024 * 1024) {
+            throw new Error(`Le maillage « ${refName} » dépasse 8 Mo.`);
+          }
+          sourceStlBase64 = arrayBufferToBase64(asset.stlBuffer);
+          sourceGeom = loader.parse(asset.stlBuffer);
+        } else {
+          const refProject = await getProject(refName);
+          if (!refProject) {
+            throw new Error(`Projet « ${refName} » introuvable.`);
+          }
+          sourceScadCode = refProject.code;
+          sourceAssets = await getReferencedAssetsPayload(refProject.code);
+        }
+
+        let generatedStlBase64: string | undefined;
+        let generatedAssets: Array<{ name: string; stlBase64: string }> | undefined;
+        if (geometry && !compiling && !compileError) {
+          const genBuf = await geometryToBinaryStlBuffer(geometry);
+          if (genBuf.byteLength > 84 && genBuf.byteLength <= 8 * 1024 * 1024) {
+            generatedStlBase64 = arrayBufferToBase64(genBuf);
+          }
+        }
+        if (!generatedStlBase64) {
+          generatedAssets = await getReferencedAssetsPayload(code);
+        }
+
+        let sourceReport = sourceGeom ? extractReverseGeometryReport(sourceGeom, refName) : undefined;
+
+        const res = await fetch('/api/diff/compare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(sourceStlBase64 ? { sourceStlBase64 } : { sourceScadCode, sourceAssets }),
+            ...(generatedStlBase64
+              ? { generatedStlBase64 }
+              : { generatedScadCode: code, generatedAssets }),
+            ...(sourceReport ? { geometryReport: sourceReport } : {}),
+          }),
+        });
+
+        const data = (await res.json()) as {
+          diffControl?: BooleanDiffControlReport;
+          sourceStlBase64?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.diffControl) {
+          throw new Error(data.error ?? `Erreur HTTP ${res.status}`);
+        }
+
+        if (!sourceStlBase64 && data.sourceStlBase64) {
+          sourceStlBase64 = data.sourceStlBase64;
+        }
+        if (!sourceGeom && sourceStlBase64) {
+          sourceGeom = loader.parse(base64ToArrayBuffer(sourceStlBase64));
+        }
+        if (!sourceGeom || !sourceStlBase64) {
+          throw new Error('Impossible de reconstruire le maillage de référence.');
+        }
+
+        sourceGeom.computeBoundingBox();
+        if (!sourceGeom.attributes.normal) {
+          sourceGeom.computeVertexNormals();
+        }
+        if (!sourceReport) {
+          sourceReport = extractReverseGeometryReport(sourceGeom, refName);
+        }
+
+        const diffControl = data.diffControl;
+        const elapsed = Date.now() - startedAt;
+        const detail = !diffControl.hasDeviations
+          ? `Diffs conformes (${diffControl.method === 'openscad_cgal' ? 'CGAL' : 'voxels'}) : rien ne dépasse — mission accomplie !`
+          : `Écarts détectés · Manquant: ${diffControl.missingVolumeCm3} cm³ (${diffControl.missingZones.length} z.) · En trop: ${diffControl.extraVolumeCm3} cm³ (${diffControl.extraZones.length} z.)`;
+
+        setReverseProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                steps: prev.steps.map((s) =>
+                  s.id === stepId ? { ...s, status: 'done', elapsedMs: elapsed, detail } : s,
+                ),
+              }
+            : prev,
+        );
+
+        if (diffControl.hasDeviations) {
+          const sourceSnapshots = renderMultiviewSnapshots(sourceGeom);
+          const diffPreviews = renderBooleanDiffPreviews(sourceGeom, {
+            generatedStlBase64: diffControl.generatedStlBase64,
+            missingStlBase64: diffControl.missingStlBase64,
+            extraStlBase64: diffControl.extraStlBase64,
+          });
+          setPendingDiffReview({
+            projectName: activeModelName,
+            scadCode: code,
+            summary: aiSummary ?? '',
+            printNotes: aiPrintNotes ?? '',
+            sourceStlBase64,
+            sourceReport,
+            sourceSnapshots,
+            diffControl,
+            previews: diffPreviews,
+            passNumber: 1,
+          });
+        }
+
+        return {
+          hasDeviations: diffControl.hasDeviations,
+          referenceName: refName,
+          missingVolumeCm3: diffControl.missingVolumeCm3,
+          extraVolumeCm3: diffControl.extraVolumeCm3,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Échec de comparaison booléenne 3D.';
+        setReverseProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                steps: prev.steps.map((s) =>
+                  s.status === 'running' ? { ...s, status: 'error', detail: msg } : s,
+                ),
+              }
+            : prev,
+        );
+        throw err instanceof Error ? err : new Error(msg);
+      } finally {
+        sourceGeom?.dispose();
+        setComparingDiff(false);
+      }
+    },
+    [
+      activeModelName,
+      aiPrintNotes,
+      aiSummary,
+      code,
+      compileError,
+      compiling,
+      geometry,
+      getReferencedAssetsPayload,
+    ],
+  );
+
+  const handleCompareWithUploadedFile = useCallback(
+    async (file: File) => {
+      const parts = await parseImportedMeshFile(file);
+      let workingGeom: THREE.BufferGeometry | null = null;
+      try {
+        const { label, geom, triangleCount } = buildSelectedGeometry(
+          parts,
+          parts.length > 1 ? -1 : 0,
+          true,
+          file.name.replace(/\.(stl|3mf)$/i, ''),
+        );
+        workingGeom = geom;
+        const stlBuffer = await geometryToBinaryStlBuffer(geom);
+        const metricsInfo = analyzeZUpGeometry(geom);
+        let assetName = normalizeAssetName(label);
+        if (await getMeshAsset(assetName)) {
+          const stem = assetName.replace(/\.stl$/i, '');
+          assetName = `${stem}_${Date.now().toString().slice(-4)}.stl`;
+        }
+        await saveMeshAsset({
+          name: assetName,
+          stlBuffer,
+          triangleCount,
+          dimensions: metricsInfo.dimensions,
+          createdAt: Date.now(),
+        });
+        const updatedAssets = await listMeshAssets();
+        setMeshAssets(updatedAssets);
+        return await handleCompareWithReference(`asset:${assetName}`);
+      } finally {
+        workingGeom?.dispose();
+        for (const p of parts) {
+          p.geometry.dispose();
+        }
+      }
+    },
+    [handleCompareWithReference],
   );
 
   const handleConfirmImportReverseAi = async ({
@@ -550,13 +1406,13 @@ export default function App() {
     centerAndGround: boolean;
     hint: string;
   }) => {
-    if (!pendingImport || importBusyMode) return;
+    if (!pendingImport || importBusyMode || fixingDiff) return;
     setImportBusyMode('reverse');
     setImportError(null);
 
     let workingGeom: THREE.BufferGeometry | null = null;
     try {
-      const { label, geom } = buildSelectedGeometry(
+      const { label, geom, triangleCount } = buildSelectedGeometry(
         pendingImport.parts,
         selectedIndex,
         centerAndGround,
@@ -566,6 +1422,21 @@ export default function App() {
 
       const projectName = await createUniqueProjectName(`${label}_bosl2`);
       const result = await runReverseEngineeringApi(geom, label, projectName, hint);
+
+      if (result.sourceStlBase64) {
+        const assetName = normalizeAssetName(label);
+        if (!(await getMeshAsset(assetName))) {
+          const metricsInfo = analyzeZUpGeometry(geom);
+          await saveMeshAsset({
+            name: assetName,
+            stlBuffer: base64ToArrayBuffer(result.sourceStlBase64),
+            triangleCount,
+            dimensions: metricsInfo.dimensions,
+            createdAt: Date.now(),
+          });
+          listMeshAssets().then(setMeshAssets).catch(() => undefined);
+        }
+      }
 
       const created = await createProject(projectName, result.scadCode);
       await saveProject(created.name, result.scadCode, {
@@ -580,9 +1451,31 @@ export default function App() {
       setAiSummary(result.summary);
       setAiPrintNotes(result.printNotes);
       setAiPrevCode(null);
-      setActiveTab('params');
-      closePendingImport();
       triggerCompile(result.scadCode);
+
+      if (result.diffControl?.hasDeviations && result.diffPreviews && result.sourceStlBase64) {
+        setPendingDiffReview({
+          projectName: created.name,
+          scadCode: result.scadCode,
+          summary: result.summary,
+          printNotes: result.printNotes,
+          sourceStlBase64: result.sourceStlBase64,
+          sourceReport: result.sourceReport,
+          sourceSnapshots: result.sourceSnapshots,
+          diffControl: result.diffControl,
+          previews: result.diffPreviews,
+          passNumber: 1,
+        });
+        setImportBusyMode(null);
+      } else if (result.diffControl && !result.diffControl.hasDeviations) {
+        setImportDiffResolvedNotice(
+          'Contrôle étape 5 validé : rien ne dépasse entre Avant et Après — mission accomplie !',
+        );
+        setImportBusyMode(null);
+      } else {
+        setActiveTab('params');
+        closePendingImport();
+      }
     } catch (err) {
       setImportError(
         err instanceof Error ? err.message : 'Échec du reverse engineering IA.',
@@ -594,6 +1487,7 @@ export default function App() {
   };
 
   const handleReverseImportedAsset = async (assetName: string) => {
+    await saveQueueRef.current.catch(() => undefined);
     const asset = await getMeshAsset(assetName);
     let sourceGeom: THREE.BufferGeometry | null = null;
     let shouldDisposeSource = false;
@@ -609,27 +1503,162 @@ export default function App() {
         throw new Error(`Maillage ${assetName} introuvable dans IndexedDB.`);
       }
 
+      const projectName = await createUniqueProjectName(
+        `${buildConversionStem(assetName)}_bosl2`,
+      );
       const result = await runReverseEngineeringApi(
         sourceGeom,
         assetName,
-        activeModelName,
+        projectName,
         'Reconstruis cette pièce en code OpenSCAD + BOSL2 100 % paramétrique (sans import()).',
       );
 
-      setAiPrevCode(code);
-      setAiSummary(result.summary);
-      setAiPrintNotes(result.printNotes);
-      setCode(result.scadCode);
-      persistCodeInBrowser(activeModelName, result.scadCode, {
+      const created = await createProject(projectName, result.scadCode);
+      await saveProject(created.name, result.scadCode, {
         summary: result.summary,
         printNotes: result.printNotes,
       });
+      const updatedList = await listProjects();
+
+      setModels(updatedList);
+      setActiveModelName(created.name);
+      setCode(result.scadCode);
+      setAiSummary(result.summary);
+      setAiPrintNotes(result.printNotes);
+      setAiPrevCode(null);
+      setConfirmDelete(false);
+      setRenaming(false);
+      setRenameModelName('');
+      setIoStatus(null);
       triggerCompile(result.scadCode);
 
+      if (result.diffControl?.hasDeviations && result.diffPreviews && result.sourceStlBase64) {
+        setPendingDiffReview({
+          projectName: created.name,
+          scadCode: result.scadCode,
+          summary: result.summary,
+          printNotes: result.printNotes,
+          sourceStlBase64: result.sourceStlBase64,
+          sourceReport: result.sourceReport,
+          sourceSnapshots: result.sourceSnapshots,
+          diffControl: result.diffControl,
+          previews: result.diffPreviews,
+          passNumber: 1,
+        });
+      }
+
       return {
+        projectName: created.name,
         lineCount: result.scadCode.split(/\r?\n/).length,
         paramCount: parseScadParams(result.scadCode).length,
         snapshotCount: result.snapshotCount,
+        modelUsed: result.modelUsed,
+        fidelity: result.fidelity,
+        diffControl: result.diffControl,
+        aiCallsCount: result.aiCallsCount,
+        totalUsage: result.totalUsage,
+      };
+    } finally {
+      if (shouldDisposeSource) {
+        sourceGeom?.dispose();
+      }
+    }
+  };
+
+  const handleConfirmImportSliceLocal = async ({
+    selectedIndex,
+    centerAndGround,
+  }: {
+    selectedIndex: number;
+    centerAndGround: boolean;
+  }) => {
+    if (!pendingImport || importBusyMode) return;
+    setImportBusyMode('slice');
+    setImportError(null);
+
+    let workingGeom: THREE.BufferGeometry | null = null;
+    try {
+      const { label, geom } = buildSelectedGeometry(
+        pendingImport.parts,
+        selectedIndex,
+        centerAndGround,
+        pendingImport.fileName.replace(/\.(stl|3mf)$/i, ''),
+      );
+      workingGeom = geom;
+
+      const result = sliceGeometryToOpenScad(geom, label);
+      const summary = `Conversion locale par tranches Z (${result.tierCount} étages, ${result.loopCount} contours). Ajustez l'épaisseur des murs avec epaisseur_murs_delta et la hauteur de chaque étage dans l'onglet Paramètres.`;
+      const projectName = await createUniqueProjectName(`${label}_tranches`);
+      const created = await createProject(projectName, result.scadCode);
+      await saveProject(created.name, result.scadCode, { summary, printNotes: '' });
+      const updatedList = await listProjects();
+
+      setModels(updatedList);
+      setActiveModelName(created.name);
+      setCode(result.scadCode);
+      setAiSummary(summary);
+      setAiPrintNotes('');
+      setAiPrevCode(null);
+      setActiveTab('params');
+      closePendingImport();
+      triggerCompile(result.scadCode);
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Échec de l’extraction locale par tranches Z.',
+      );
+      setImportBusyMode(null);
+    } finally {
+      workingGeom?.dispose();
+    }
+  };
+
+  const handleSliceImportedAssetLocally = async (assetName: string) => {
+    await saveQueueRef.current.catch(() => undefined);
+    const asset = await getMeshAsset(assetName);
+    let sourceGeom: THREE.BufferGeometry | null = null;
+    let shouldDisposeSource = false;
+
+    try {
+      if (asset) {
+        const loader = new (await import('three/examples/jsm/loaders/STLLoader.js')).STLLoader();
+        sourceGeom = loader.parse(asset.stlBuffer);
+        shouldDisposeSource = true;
+      } else if (geometry) {
+        sourceGeom = geometry;
+      } else {
+        throw new Error(`Maillage ${assetName} introuvable dans IndexedDB.`);
+      }
+
+      const result = sliceGeometryToOpenScad(sourceGeom, assetName);
+      const summary = `Conversion locale par tranches Z (${result.tierCount} étages, ${result.loopCount} contours). Ajustez l'épaisseur des murs (epaisseur_murs_delta) et les hauteurs d'étages dans Paramètres.`;
+
+      const projectName = await createUniqueProjectName(
+        `${buildConversionStem(assetName)}_tranches`,
+      );
+      const created = await createProject(projectName, result.scadCode);
+      await saveProject(created.name, result.scadCode, {
+        summary,
+        printNotes: '',
+      });
+      const updatedList = await listProjects();
+
+      setModels(updatedList);
+      setActiveModelName(created.name);
+      setCode(result.scadCode);
+      setAiSummary(summary);
+      setAiPrintNotes('');
+      setAiPrevCode(null);
+      setConfirmDelete(false);
+      setRenaming(false);
+      setRenameModelName('');
+      setIoStatus(null);
+      triggerCompile(result.scadCode);
+
+      return {
+        projectName: created.name,
+        lineCount: result.scadCode.split(/\r?\n/).length,
+        paramCount: parseScadParams(result.scadCode).length,
+        tierCount: result.tierCount,
       };
     } finally {
       if (shouldDisposeSource) {
@@ -851,12 +1880,39 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setCreatingNew((v) => !v)}
+                  onClick={() => {
+                    setCreatingNew((v) => !v);
+                    setRenaming(false);
+                    setConfirmDelete(false);
+                    setIoStatus(null);
+                  }}
                   title="Nouveau projet"
                   aria-label="Nouveau projet"
                   className="flex h-8 w-8 items-center justify-center rounded border border-slate-700 bg-[#0D1014] text-slate-300 transition-colors hover:border-amber-500/50 hover:text-amber-300 shrink-0"
                 >
                   <Plus className="h-3.5 w-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!activeModelName}
+                  onClick={() => {
+                    setRenaming((v) => {
+                      const next = !v;
+                      if (next) {
+                        setRenameModelName(activeModelName);
+                      }
+                      return next;
+                    });
+                    setCreatingNew(false);
+                    setConfirmDelete(false);
+                    setIoStatus(null);
+                  }}
+                  title="Renommer ce projet"
+                  aria-label="Renommer ce projet"
+                  className="flex h-8 w-8 items-center justify-center rounded border border-slate-700 bg-[#0D1014] text-slate-300 transition-colors hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40 shrink-0"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
                 </button>
 
                 <button
@@ -881,7 +1937,11 @@ export default function App() {
                 {models.length > 1 && (
                   <button
                     type="button"
-                    onClick={() => setConfirmDelete((v) => !v)}
+                    onClick={() => {
+                      setConfirmDelete((v) => !v);
+                      setCreatingNew(false);
+                      setRenaming(false);
+                    }}
                     title="Supprimer ce projet"
                     aria-label="Supprimer ce projet"
                     className="flex h-8 w-8 items-center justify-center rounded border border-slate-700 bg-[#0D1014] text-slate-400 transition-colors hover:border-rose-500/50 hover:text-rose-300 shrink-0"
@@ -897,6 +1957,12 @@ export default function App() {
                     type="text"
                     value={newModelName}
                     onChange={(e) => setNewModelName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setCreatingNew(false);
+                        setNewModelName('');
+                      }
+                    }}
                     placeholder="support_capteur.scad"
                     className="min-w-0 flex-1 rounded border border-slate-700 bg-[#0D1014] px-2.5 py-1 font-mono text-xs text-slate-100 outline-none focus:border-amber-500"
                     autoFocus
@@ -916,6 +1982,56 @@ export default function App() {
                     }}
                     className="flex h-7 w-7 items-center justify-center rounded border border-slate-700 text-slate-400 hover:text-white shrink-0"
                     aria-label="Annuler"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              )}
+
+              {renaming && (
+                <form onSubmit={handleRenameModel} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={renameModelName}
+                    onChange={(e) => setRenameModelName(e.target.value)}
+                    onFocus={(e) => {
+                      const dotIdx = e.currentTarget.value.lastIndexOf('.');
+                      if (dotIdx > 0) {
+                        e.currentTarget.setSelectionRange(0, dotIdx);
+                      } else {
+                        e.currentTarget.select();
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setRenaming(false);
+                        setRenameModelName('');
+                        setIoStatus(null);
+                      }
+                    }}
+                    placeholder="nouveau_nom.scad"
+                    aria-label="Nouveau nom du projet"
+                    className="min-w-0 flex-1 rounded border border-slate-700 bg-[#0D1014] px-2.5 py-1 font-mono text-xs text-slate-100 outline-none focus:border-amber-500"
+                    autoFocus
+                  />
+                  <button
+                    type="submit"
+                    className="flex h-7 w-7 items-center justify-center rounded bg-amber-500 text-slate-950 hover:bg-amber-400 shrink-0"
+                    title="Valider le renommage"
+                    aria-label="Valider le renommage"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenaming(false);
+                      setRenameModelName('');
+                      setIoStatus(null);
+                    }}
+                    className="flex h-7 w-7 items-center justify-center rounded border border-slate-700 text-slate-400 hover:text-white shrink-0"
+                    title="Annuler"
+                    aria-label="Annuler le renommage"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -1002,8 +2118,26 @@ export default function App() {
                   lastPrintNotes={aiPrintNotes}
                   importedAssetInCode={importedAssetInCode}
                   onReverseImportedAsset={handleReverseImportedAsset}
+                  onSliceImportedAssetLocally={handleSliceImportedAssetLocally}
                   getReferencedAssetsPayload={getReferencedAssetsPayload}
                   onSwitchTab={setActiveTab}
+                  reverseProgress={reverseProgress}
+                  pendingDiffReview={pendingDiffReview}
+                  fixingDiff={fixingDiff}
+                  comparingDiff={comparingDiff}
+                  models={models}
+                  meshAssets={meshAssets}
+                  onCompareWithReference={handleCompareWithReference}
+                  onCompareWithUploadedFile={handleCompareWithUploadedFile}
+                  onConfirmDiffFix={async () => {
+                    if (!pendingDiffReview) {
+                      return { hasDeviations: false };
+                    }
+                    return runDiffCorrectionApi(pendingDiffReview);
+                  }}
+                  onDismissDiffReview={() => {
+                    setPendingDiffReview(null);
+                  }}
                 />
               )}
               {activeTab === 'dfm' && (
@@ -1074,9 +2208,25 @@ export default function App() {
           parts={pendingImport.parts}
           busyMode={importBusyMode}
           error={importError}
+          reverseProgress={reverseProgress}
+          pendingDiffReview={pendingDiffReview}
+          fixingDiff={fixingDiff}
+          diffResolvedNotice={importDiffResolvedNotice}
           onCancel={closePendingImport}
+          onConfirmDiffFix={() => {
+            if (pendingDiffReview) {
+              void runDiffCorrectionApi(pendingDiffReview).catch(() => undefined);
+            }
+          }}
+          onKeepDiffAsIs={() => {
+            closePendingImport();
+            setActiveTab('params');
+          }}
           onImportRemix={(opts) => {
             void handleConfirmImportRemix(opts);
+          }}
+          onImportSliceLocal={(opts) => {
+            void handleConfirmImportSliceLocal(opts);
           }}
           onImportReverseAi={(opts) => {
             void handleConfirmImportReverseAi(opts);
